@@ -6,7 +6,7 @@ const config: Config = {
     "./pages/**/*.{js,ts,jsx,tsx,mdx}",
     "./components/**/*.{js,ts,jsx,tsx,mdx}",
     "./src/**/*.{js,ts,jsx,tsx,mdx}",
-    // If you are importing UI components from the shared packages folder:
+    // Reaches up to scan common components or UI structures across the monorepo
     "../../packages/**/*.{js,ts,jsx,tsx,mdx}"
   ],
   theme: {

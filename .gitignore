@@ -1,0 +1,13 @@
+node_modules/
+dist/
+.env
+.env.local
+.env.*.local
+*.log
+.turbo/
+.next/
+coverage/
+packages/db/populate-ai.ts
+packages/db/test-query.ts
+prisma/*.db
+*.tsbuildinfo

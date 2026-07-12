@@ -1,0 +1,317 @@
+{
+  "openapi": "3.0.3",
+  "info": {
+    "title": "Codity API",
+    "description": "Distributed Job Scheduling Platform REST API",
+    "version": "0.1.0"
+  },
+  "servers": [
+    { "url": "http://localhost:3001", "description": "Local development" }
+  ],
+  "components": {
+    "securitySchemes": {
+      "BearerAuth": {
+        "type": "http",
+        "scheme": "bearer",
+        "bearerFormat": "JWT"
+      }
+    },
+    "schemas": {
+      "Error": {
+        "type": "object",
+        "properties": {
+          "code": { "type": "string" },
+          "message": { "type": "string" },
+          "requestId": { "type": "string" }
+        }
+      },
+      "User": {
+        "type": "object",
+        "properties": {
+          "id": { "type": "string", "format": "uuid" },
+          "email": { "type": "string", "format": "email" },
+          "name": { "type": "string" }
+        }
+      },
+      "AuthTokens": {
+        "type": "object",
+        "properties": {
+          "accessToken": { "type": "string" },
+          "refreshToken": { "type": "string" }
+        }
+      },
+      "Job": {
+        "type": "object",
+        "properties": {
+          "id": { "type": "string", "format": "uuid" },
+          "queueId": { "type": "string", "format": "uuid" },
+          "queueName": { "type": "string" },
+          "projectId": { "type": "string", "format": "uuid" },
+          "type": { "type": "string", "enum": ["IMMEDIATE", "DELAYED", "SCHEDULED", "RECURRING", "BATCH"] },
+          "status": { "type": "string", "enum": ["QUEUED", "SCHEDULED", "CLAIMED", "RUNNING", "COMPLETED", "FAILED", "DEAD_LETTER"] },
+          "priority": { "type": "integer" },
+          "payload": { "type": "object" },
+          "attempt": { "type": "integer" },
+          "createdAt": { "type": "string", "format": "date-time" }
+        }
+      },
+      "PaginatedJobs": {
+        "type": "object",
+        "properties": {
+          "data": { "type": "array", "items": { "$ref": "#/components/schemas/Job" } },
+          "nextCursor": { "type": "string", "nullable": true },
+          "hasMore": { "type": "boolean" }
+        }
+      }
+    }
+  },
+  "paths": {
+    "/health": {
+      "get": {
+        "summary": "Health check",
+        "tags": ["System"],
+        "responses": {
+          "200": { "description": "Service is healthy" }
+        }
+      }
+    },
+    "/ready": {
+      "get": {
+        "summary": "Readiness check (includes DB connectivity)",
+        "tags": ["System"],
+        "responses": {
+          "200": { "description": "Service is ready" },
+          "503": { "description": "Service is not ready" }
+        }
+      }
+    },
+    "/api/auth/register": {
+      "post": {
+        "summary": "Register a new user",
+        "tags": ["Auth"],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": ["email", "password"],
+                "properties": {
+                  "email": { "type": "string", "format": "email" },
+                  "password": { "type": "string", "minLength": 8 },
+                  "name": { "type": "string" }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": { "description": "User created" },
+          "409": { "description": "Email already exists" }
+        }
+      }
+    },
+    "/api/auth/login": {
+      "post": {
+        "summary": "Login and get tokens",
+        "tags": ["Auth"],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": ["email", "password"],
+                "properties": {
+                  "email": { "type": "string" },
+                  "password": { "type": "string" }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": { "description": "Login successful" },
+          "401": { "description": "Invalid credentials" }
+        }
+      }
+    },
+    "/api/jobs": {
+      "get": {
+        "summary": "List jobs (cursor-based pagination)",
+        "tags": ["Jobs"],
+        "security": [{ "BearerAuth": [] }],
+        "parameters": [
+          { "name": "queueId", "in": "query", "schema": { "type": "string" } },
+          { "name": "status", "in": "query", "schema": { "type": "string" } },
+          { "name": "type", "in": "query", "schema": { "type": "string" } },
+          { "name": "cursor", "in": "query", "schema": { "type": "string" } },
+          { "name": "limit", "in": "query", "schema": { "type": "integer", "default": 20 } }
+        ],
+        "responses": {
+          "200": { "description": "Paginated list of jobs" }
+        }
+      },
+      "post": {
+        "summary": "Create a new job",
+        "tags": ["Jobs"],
+        "security": [{ "BearerAuth": [] }],
+        "parameters": [
+          { "name": "Idempotency-Key", "in": "header", "schema": { "type": "string" } }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": ["queueId"],
+                "properties": {
+                  "queueId": { "type": "string", "format": "uuid" },
+                  "type": { "type": "string", "enum": ["IMMEDIATE", "DELAYED", "SCHEDULED", "RECURRING", "BATCH"] },
+                  "payload": { "type": "object" },
+                  "priority": { "type": "integer" },
+                  "delaySeconds": { "type": "integer" },
+                  "scheduledAt": { "type": "string", "format": "date-time" },
+                  "cronExpression": { "type": "string" },
+                  "idempotencyKey": { "type": "string" }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": { "description": "Job created" },
+          "200": { "description": "Job already exists (idempotent)" }
+        }
+      }
+    },
+    "/api/jobs/batch": {
+      "post": {
+        "summary": "Create a batch of jobs",
+        "tags": ["Jobs"],
+        "security": [{ "BearerAuth": [] }],
+        "responses": {
+          "201": { "description": "Batch created" }
+        }
+      }
+    },
+    "/api/jobs/{id}": {
+      "get": {
+        "summary": "Get job detail with executions and logs",
+        "tags": ["Jobs"],
+        "security": [{ "BearerAuth": [] }],
+        "parameters": [
+          { "name": "id", "in": "path", "required": true, "schema": { "type": "string" } }
+        ],
+        "responses": {
+          "200": { "description": "Job detail" }
+        }
+      }
+    },
+    "/api/jobs/{id}/cancel": {
+      "post": {
+        "summary": "Cancel a queued or scheduled job",
+        "tags": ["Jobs"],
+        "security": [{ "BearerAuth": [] }],
+        "parameters": [
+          { "name": "id", "in": "path", "required": true, "schema": { "type": "string" } }
+        ],
+        "responses": {
+          "200": { "description": "Job cancelled" }
+        }
+      }
+    },
+    "/api/jobs/retry": {
+      "post": {
+        "summary": "Retry a job from the Dead Letter Queue",
+        "tags": ["Jobs", "DLQ"],
+        "security": [{ "BearerAuth": [] }],
+        "responses": {
+          "200": { "description": "Job requeued" }
+        }
+      }
+    },
+    "/api/jobs/dlq/list": {
+      "get": {
+        "summary": "List dead letter queue entries",
+        "tags": ["DLQ"],
+        "security": [{ "BearerAuth": [] }],
+        "parameters": [
+          { "name": "queueId", "in": "query", "schema": { "type": "string" } },
+          { "name": "limit", "in": "query", "schema": { "type": "integer", "default": 20 } }
+        ],
+        "responses": {
+          "200": { "description": "DLQ entries" }
+        }
+      }
+    },
+    "/api/queues": {
+      "get": {
+        "summary": "List queues",
+        "tags": ["Queues"],
+        "security": [{ "BearerAuth": [] }],
+        "responses": {
+          "200": { "description": "List of queues" }
+        }
+      },
+      "post": {
+        "summary": "Create a queue",
+        "tags": ["Queues"],
+        "security": [{ "BearerAuth": [] }],
+        "responses": {
+          "201": { "description": "Queue created" }
+        }
+      }
+    },
+    "/api/queues/{id}/stats": {
+      "get": {
+        "summary": "Get queue statistics",
+        "tags": ["Queues"],
+        "security": [{ "BearerAuth": [] }],
+        "parameters": [
+          { "name": "id", "in": "path", "required": true, "schema": { "type": "string" } }
+        ],
+        "responses": {
+          "200": { "description": "Queue stats" }
+        }
+      }
+    },
+    "/api/queues/{id}/pause": {
+      "post": {
+        "summary": "Pause a queue",
+        "tags": ["Queues"],
+        "security": [{ "BearerAuth": [] }],
+        "parameters": [
+          { "name": "id", "in": "path", "required": true, "schema": { "type": "string" } }
+        ],
+        "responses": {
+          "200": { "description": "Queue paused" }
+        }
+      }
+    },
+    "/api/queues/{id}/resume": {
+      "post": {
+        "summary": "Resume a queue",
+        "tags": ["Queues"],
+        "security": [{ "BearerAuth": [] }],
+        "parameters": [
+          { "name": "id", "in": "path", "required": true, "schema": { "type": "string" } }
+        ],
+        "responses": {
+          "200": { "description": "Queue resumed" }
+        }
+      }
+    },
+    "/api/workers": {
+      "get": {
+        "summary": "List all registered workers",
+        "tags": ["Workers"],
+        "security": [{ "BearerAuth": [] }],
+        "responses": {
+          "200": { "description": "List of workers" }
+        }
+      }
+    }
+  }
+}

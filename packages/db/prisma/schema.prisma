@@ -1,0 +1,369 @@
+// ──────────────────────────────────────────────────────────────────
+// Codity — Distributed Job Scheduling Platform
+// Prisma Schema
+//
+// Design decisions documented in /docs/DESIGN_DECISIONS.md
+// - UUID v4 used as PKs (Prisma doesn't natively support UUID v7;
+//   application layer generates v7-like sortable IDs via uuid lib)
+// - Hot-path tables (Jobs) denormalize queue_name for read perf
+// - ON DELETE rules: most are Restrict to prevent silent orphans;
+//   Cascade only where deletion semantics demand it
+// ──────────────────────────────────────────────────────────────────
+
+generator client {
+  provider        = "prisma-client-js"
+  previewFeatures = ["fullTextSearch"]
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ──────────────────────────────────────────────────────────────────
+// ENUMS
+// ──────────────────────────────────────────────────────────────────
+
+enum UserRole {
+  ADMIN
+  USER
+}
+
+enum OrgRole {
+  OWNER
+  ADMIN
+  MEMBER
+}
+
+enum JobStatus {
+  QUEUED
+  SCHEDULED
+  CLAIMED
+  RUNNING
+  COMPLETED
+  FAILED
+  DEAD_LETTER
+  BLOCKED
+}
+
+enum JobType {
+  IMMEDIATE
+  DELAYED
+  SCHEDULED
+  RECURRING
+  BATCH
+}
+
+enum RetryStrategy {
+  FIXED_DELAY
+  LINEAR_BACKOFF
+  EXPONENTIAL_BACKOFF
+}
+
+// ──────────────────────────────────────────────────────────────────
+// AUTH & ORGANIZATIONS
+// ──────────────────────────────────────────────────────────────────
+
+model User {
+  id           String   @id @default(uuid()) @db.Uuid
+  email        String   @unique @db.VarChar(255)
+  passwordHash String   @map("password_hash") @db.VarChar(255)
+  name         String?  @db.VarChar(100)
+  role         UserRole @default(USER)
+  createdAt    DateTime @default(now()) @map("created_at")
+  updatedAt    DateTime @updatedAt @map("updated_at")
+
+  memberships OrgMembership[]
+
+  @@map("users")
+}
+
+model Organization {
+  id        String   @id @default(uuid()) @db.Uuid
+  name      String   @db.VarChar(100)
+  slug      String   @unique @db.VarChar(100)
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  members  OrgMembership[]
+  projects Project[]
+
+  @@map("organizations")
+}
+
+model OrgMembership {
+  id             String   @id @default(uuid()) @db.Uuid
+  userId         String   @map("user_id") @db.Uuid
+  organizationId String   @map("organization_id") @db.Uuid
+  role           OrgRole  @default(MEMBER)
+  createdAt      DateTime @default(now()) @map("created_at")
+
+  user         User         @relation(fields: [userId], references: [id], onDelete: Cascade)
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, organizationId])
+  @@map("org_memberships")
+}
+
+// ──────────────────────────────────────────────────────────────────
+// PROJECTS & QUEUES
+// ──────────────────────────────────────────────────────────────────
+
+model Project {
+  id             String   @id @default(uuid()) @db.Uuid
+  organizationId String   @map("organization_id") @db.Uuid
+  name           String   @db.VarChar(100)
+  slug           String   @db.VarChar(100)
+  description    String?  @db.Text
+  createdAt      DateTime @default(now()) @map("created_at")
+  updatedAt      DateTime @updatedAt @map("updated_at")
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Restrict)
+  queues       Queue[]
+
+  @@unique([organizationId, slug])
+  @@map("projects")
+}
+
+model Queue {
+  id               String  @id @default(uuid()) @db.Uuid
+  projectId        String  @map("project_id") @db.Uuid
+  name             String  @db.VarChar(100)
+  description      String? @db.Text
+  concurrencyLimit Int     @default(1) @map("concurrency_limit")
+  priority         Int     @default(0)
+  isPaused         Boolean @default(false) @map("is_paused")
+
+  retryStrategy    RetryStrategy @default(EXPONENTIAL_BACKOFF) @map("retry_strategy")
+  maxRetries       Int           @default(3) @map("max_retries")
+  retryBaseDelayMs Int           @default(1000) @map("retry_base_delay_ms")
+  retryMaxDelayMs  Int           @default(60000) @map("retry_max_delay_ms")
+
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  project Project @relation(fields: [projectId], references: [id], onDelete: Restrict)
+  jobs    Job[]
+
+  @@unique([projectId, name])
+  @@map("queues")
+}
+
+// ──────────────────────────────────────────────────────────────────
+// JOBS — the hot path
+// ──────────────────────────────────────────────────────────────────
+
+model Job {
+  id        String @id @default(uuid()) @db.Uuid
+  queueId   String @map("queue_id") @db.Uuid
+  queueName String @map("queue_name") @db.VarChar(100) // denormalized for read perf
+  projectId String @map("project_id") @db.Uuid
+
+  type     JobType   @default(IMMEDIATE)
+  status   JobStatus @default(QUEUED)
+  priority Int       @default(0)
+
+  payload  Json? // structured job payload
+  metadata Json? // arbitrary key-value pairs
+
+  idempotencyKey String? @unique @map("idempotency_key") @db.VarChar(255)
+
+  // Scheduling
+  scheduledAt    DateTime? @map("scheduled_at")
+  cronExpression String?   @map("cron_expression") @db.VarChar(100)
+  nextRunAt      DateTime? @map("next_run_at")
+
+  // Execution tracking
+  claimedBy   String?   @map("claimed_by") @db.Uuid // worker ID
+  worker      Worker?   @relation("ClaimedByWorker", fields: [claimedBy], references: [id])
+  claimedAt   DateTime? @map("claimed_at")
+  startedAt   DateTime? @map("started_at")
+  completedAt DateTime? @map("completed_at")
+
+  // Retry state
+  attempt    Int     @default(0)
+  maxRetries Int?    @map("max_retries") // override queue default
+  lastError  String? @map("last_error") @db.Text
+
+  // Batch support
+  batchId    String? @map("batch_id") @db.Uuid
+  batchIndex Int?    @map("batch_index")
+
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  queue          Queue          @relation(fields: [queueId], references: [id], onDelete: Restrict)
+  executions     JobExecution[]
+  logs           JobLog[]
+  retryHistories RetryHistory[]
+
+  dependencies JobDependency[] @relation("DependentJobs")
+  dependents   JobDependency[] @relation("DependencyJobs")
+
+  @@index([queueId, status, scheduledAt], name: "idx_jobs_poll")
+  @@index([status, priority], name: "idx_jobs_priority")
+  @@index([batchId], name: "idx_jobs_batch")
+  @@index([claimedBy], name: "idx_jobs_worker")
+  @@index([scheduledAt], name: "idx_jobs_scheduled")
+  @@map("jobs")
+}
+
+// ──────────────────────────────────────────────────────────────────
+// JOB EXECUTIONS — one row per execution attempt
+// ──────────────────────────────────────────────────────────────────
+
+model JobExecution {
+  id       String @id @default(uuid()) @db.Uuid
+  jobId    String @map("job_id") @db.Uuid
+  workerId String @map("worker_id") @db.Uuid
+  attempt  Int    @default(1)
+  status   String @db.VarChar(20) // running | completed | failed
+
+  startedAt   DateTime  @default(now()) @map("started_at")
+  completedAt DateTime? @map("completed_at")
+  durationMs  Int?      @map("duration_ms")
+
+  error  Json? // structured error object
+  result Json? // structured result
+
+  createdAt DateTime @default(now()) @map("created_at")
+
+  job Job @relation(fields: [jobId], references: [id], onDelete: Cascade)
+
+  @@index([jobId], name: "idx_job_executions_job")
+  @@map("job_executions")
+}
+
+// ──────────────────────────────────────────────────────────────────
+// RETRY HISTORY
+// ──────────────────────────────────────────────────────────────────
+
+model RetryHistory {
+  id             String   @id @default(uuid()) @db.Uuid
+  jobId          String   @map("job_id") @db.Uuid
+  attempt        Int
+  error          Json?
+  backoffDelayMs Int      @map("backoff_delay_ms")
+  retriedAt      DateTime @default(now()) @map("retried_at")
+  reason         String?  @db.VarChar(255)
+
+  job Job @relation(fields: [jobId], references: [id], onDelete: Cascade)
+
+  @@index([jobId], name: "idx_retry_history_job")
+  @@map("retry_history")
+}
+
+// ──────────────────────────────────────────────────────────────────
+// JOB LOGS — structured log lines per job
+// ──────────────────────────────────────────────────────────────────
+
+model JobLog {
+  id        String   @id @default(uuid()) @db.Uuid
+  jobId     String   @map("job_id") @db.Uuid
+  level     String   @db.VarChar(10) // info | warn | error | debug
+  message   String   @db.Text
+  metadata  Json?
+  timestamp DateTime @default(now())
+
+  job Job @relation(fields: [jobId], references: [id], onDelete: Cascade)
+
+  @@index([jobId, timestamp], name: "idx_job_logs_job_ts")
+  @@map("job_logs")
+}
+
+// ──────────────────────────────────────────────────────────────────
+// WORKERS
+// ──────────────────────────────────────────────────────────────────
+
+model Worker {
+  id            String   @id @default(uuid()) @db.Uuid
+  hostname      String?  @db.VarChar(255)
+  pid           Int?
+  version       String?  @db.VarChar(50)
+  startedAt     DateTime @default(now()) @map("started_at")
+  lastHeartbeat DateTime @default(now()) @map("last_heartbeat")
+  isAlive       Boolean  @default(true) @map("is_alive")
+  metadata      Json?
+
+  heartbeats WorkerHeartbeat[]
+  jobs       Job[]             @relation("ClaimedByWorker")
+
+  @@map("workers")
+}
+
+model WorkerHeartbeat {
+  id         String   @id @default(uuid()) @db.Uuid
+  workerId   String   @map("worker_id") @db.Uuid
+  timestamp  DateTime @default(now())
+  activeJobs Int      @default(0) @map("active_jobs")
+  metadata   Json?
+
+  worker Worker @relation(fields: [workerId], references: [id], onDelete: Cascade)
+
+  @@index([workerId, timestamp], name: "idx_worker_heartbeats")
+  @@map("worker_heartbeats")
+}
+
+// ──────────────────────────────────────────────────────────────────
+// DEAD LETTER QUEUE
+// ──────────────────────────────────────────────────────────────────
+
+model DeadLetterQueueEntry {
+  id        String    @id @default(uuid()) @db.Uuid
+  jobId     String    @unique @map("job_id") @db.Uuid
+  queueId   String    @map("queue_id") @db.Uuid
+  projectId String    @map("project_id") @db.Uuid
+  payload   Json?
+  metadata  Json?
+  lastError String?   @map("last_error") @db.Text
+  attempts  Int
+  deadAt    DateTime  @default(now()) @map("dead_at")
+  aiSummary String?   @map("ai_summary") @db.Text
+  retriedAt DateTime? @map("retried_at")
+  isRetried Boolean   @default(false) @map("is_retried")
+
+  @@index([queueId, isRetried], name: "idx_dlq_queue")
+  @@index([projectId], name: "idx_dlq_project")
+  @@map("dead_letter_queue")
+}
+
+// ──────────────────────────────────────────────────────────────────
+// JOB DEPENDENCIES (DAG)
+// ──────────────────────────────────────────────────────────────────
+
+model JobDependency {
+  dependentId  String @map("dependent_id") @db.Uuid
+  dependencyId String @map("dependency_id") @db.Uuid
+
+  dependent  Job @relation("DependentJobs", fields: [dependentId], references: [id], onDelete: Cascade)
+  dependency Job @relation("DependencyJobs", fields: [dependencyId], references: [id], onDelete: Cascade)
+
+  @@id([dependentId, dependencyId])
+  @@index([dependencyId], name: "idx_jobdeps_dependency")
+  @@map("job_dependencies")
+}
+
+// ──────────────────────────────────────────────────────────────────
+// DISTRIBUTED LOCKS
+// ──────────────────────────────────────────────────────────────────
+
+model DistributedLock {
+  key        String   @id @db.VarChar(255)
+  workerId   String   @map("worker_id") @db.Uuid
+  acquiredAt DateTime @default(now()) @map("acquired_at")
+  expiresAt  DateTime @map("expires_at")
+
+  @@index([expiresAt], name: "idx_locks_expires")
+  @@map("distributed_locks")
+}
+
+// ──────────────────────────────────────────────────────────────────
+// SYSTEM SETTINGS
+// ──────────────────────────────────────────────────────────────────
+
+model SystemSetting {
+  key   String @id @db.VarChar(100)
+  value Json
+  
+  @@map("system_settings")
+}
